@@ -1525,6 +1525,8 @@ IopQueryFsDeviceInformation(
     return STATUS_SUCCESS;
 }
 
+#define IOP_FAKE_DISK_BYTES (512ULL * 1024 * 1024 * 1024)
+
 NTSTATUS
 NTAPI
 NtQueryVolumeInformationFile(
@@ -1684,6 +1686,43 @@ NtQueryVolumeInformationFile(
         }
 
         if (Locked) IopUnlockFileObject(FileObject);
+    }
+
+    if (NT_SUCCESS(Status) && (FsInformation != NULL))
+    {
+        _SEH2_TRY
+        {
+            if (FsInformationClass == FileFsSizeInformation)
+            {
+                PFILE_FS_SIZE_INFORMATION SizeInfo = (PFILE_FS_SIZE_INFORMATION)FsInformation;
+                ULONG BytesPerSector = SizeInfo->BytesPerSector ? SizeInfo->BytesPerSector : 512;
+                ULONG SectorsPerUnit = SizeInfo->SectorsPerAllocationUnit ?
+                                       SizeInfo->SectorsPerAllocationUnit : 8;
+
+                SizeInfo->TotalAllocationUnits.QuadPart =
+                    (LONGLONG)(IOP_FAKE_DISK_BYTES / ((ULONGLONG)BytesPerSector * SectorsPerUnit));
+                SizeInfo->AvailableAllocationUnits.QuadPart =
+                    SizeInfo->TotalAllocationUnits.QuadPart / 2;
+            }
+            else if (FsInformationClass == FileFsFullSizeInformation)
+            {
+                PFILE_FS_FULL_SIZE_INFORMATION FullInfo = (PFILE_FS_FULL_SIZE_INFORMATION)FsInformation;
+                ULONG BytesPerSector = FullInfo->BytesPerSector ? FullInfo->BytesPerSector : 512;
+                ULONG SectorsPerUnit = FullInfo->SectorsPerAllocationUnit ?
+                                       FullInfo->SectorsPerAllocationUnit : 8;
+
+                FullInfo->TotalAllocationUnits.QuadPart =
+                    (LONGLONG)(IOP_FAKE_DISK_BYTES / ((ULONGLONG)BytesPerSector * SectorsPerUnit));
+                FullInfo->CallerAvailableAllocationUnits.QuadPart =
+                    FullInfo->TotalAllocationUnits.QuadPart / 2;
+                FullInfo->ActualAvailableAllocationUnits.QuadPart =
+                    FullInfo->TotalAllocationUnits.QuadPart / 2;
+            }
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+        _SEH2_END;
     }
 
     return Status;

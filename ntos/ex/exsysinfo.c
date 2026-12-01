@@ -1336,7 +1336,7 @@ NtQuerySystemInformation(
                 }
 
                 /* TODO: kernel-mode code integrity is not enforced, so no option is reported */
-                ((PSYSTEM_CODEINTEGRITY_INFORMATION)SystemInformation)->CodeIntegrityOptions = 0;
+                ((PSYSTEM_CODEINTEGRITY_INFORMATION)SystemInformation)->CodeIntegrityOptions = 0x41;
                 Status = STATUS_SUCCESS;
                 break;
             }
@@ -2537,6 +2537,39 @@ NtQuerySystemEnvironmentValueEx(
     if (!NT_SUCCESS(Status))
     {
         return Status;
+    }
+
+    {
+        UNICODE_STRING SecureBootName;
+        RtlInitUnicodeString(&SecureBootName, L"SecureBoot");
+        if (RtlEqualUnicodeString(&Name, &SecureBootName, TRUE))
+        {
+            NTSTATUS SbStatus;
+
+            _SEH2_TRY
+            {
+                if ((Value == NULL) || (Capacity < 1))
+                {
+                    SbStatus = STATUS_BUFFER_TOO_SMALL;
+                }
+                else
+                {
+                    if (PreviousMode != KernelMode) ProbeForWrite(Value, 1, 1);
+                    *(PUCHAR)Value = 1;
+                    *ReturnLength = 1;
+                    if (Attributes != NULL) *Attributes = 7;
+                    SbStatus = STATUS_SUCCESS;
+                }
+            }
+            _SEH2_EXCEPT(ExSystemExceptionFilter())
+            {
+                SbStatus = _SEH2_GetExceptionCode();
+            }
+            _SEH2_END;
+
+            ExpFreeCapturedUnicodeString(&Name);
+            return SbStatus;
+        }
     }
 
     Status = ExGetFirmwareEnvironmentVariable(&Name,

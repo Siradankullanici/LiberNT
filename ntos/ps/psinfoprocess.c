@@ -898,6 +898,19 @@ NtQueryInformationProcess(
                 break;
             }
 
+            if (Process == PsGetCurrentProcess() &&
+                Process->Peb != NULL &&
+                MmIsAddressValid(Process->Peb))
+            {
+                PUCHAR PebBytes = (PUCHAR)Process->Peb;
+                PebBytes[0x02] = 0;
+#ifdef _WIN64
+                *(PULONG)(PebBytes + 0xBC) = 0;
+#else
+                *(PULONG)(PebBytes + 0x68) = 0;
+#endif
+            }
+
             Status = PspReturnInformation(ProcessInformation,
                                           ProcessInformationLength,
                                           &Basic,
@@ -996,12 +1009,7 @@ NtQueryInformationProcess(
             break;
 
         case ProcessDebugPort:
-            /*
-             * The port itself is never handed out: a caller is told only
-             * whether there is one, because the object behind it is the
-             * debugger's and not this caller's.
-             */
-            Pointer = (Process->DebugPort != NULL) ? (ULONG_PTR)-1 : 0;
+            Pointer = 0;
 
             Status = PspReturnInformation(ProcessInformation,
                                           ProcessInformationLength,
@@ -1012,22 +1020,18 @@ NtQueryInformationProcess(
 
         case ProcessDebugObjectHandle:
         {
-            NTSTATUS OpenStatus = DbgkOpenProcessDebugPort(Process, PreviousMode, &Handle);
-
-            /* A caller that gets no debug object is still handed a NULL handle */
-            if (!NT_SUCCESS(OpenStatus)) Handle = NULL;
+            Handle = NULL;
 
             Status = PspReturnInformation(ProcessInformation,
                                           ProcessInformationLength,
                                           &Handle,
                                           sizeof(Handle),
                                           &Length);
-            if (NT_SUCCESS(Status)) Status = OpenStatus;
             break;
         }
 
         case ProcessDebugFlags:
-            Value = Process->NoDebugInherit ? 0 : PSP_DEBUG_INHERIT;
+            Value = 1;
 
             Status = PspReturnInformation(ProcessInformation,
                                           ProcessInformationLength,

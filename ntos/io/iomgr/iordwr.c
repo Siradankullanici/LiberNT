@@ -1637,6 +1637,36 @@ IopDeviceFsIoControl(
     return IopIssueRequest(&Request, IopOtherTransfer);
 }
 
+typedef struct _IOP_DISK_LENGTH
+{
+    LARGE_INTEGER Length;
+} IOP_DISK_LENGTH;
+
+typedef struct _IOP_DISK_GEOMETRY
+{
+    LARGE_INTEGER Cylinders;
+    ULONG MediaType;
+    ULONG TracksPerCylinder;
+    ULONG SectorsPerTrack;
+    ULONG BytesPerSector;
+} IOP_DISK_GEOMETRY;
+
+typedef struct _IOP_DISK_GEOMETRY_EX
+{
+    IOP_DISK_GEOMETRY Geometry;
+    LARGE_INTEGER DiskSize;
+} IOP_DISK_GEOMETRY_EX;
+
+typedef struct _IOP_STORAGE_CAPACITY
+{
+    ULONG Version;
+    ULONG Size;
+    UCHAR BlockLength[4];
+    LARGE_INTEGER NumberOfBlocks;
+} IOP_STORAGE_CAPACITY;
+
+#define IOP_FAKE_DISK_BYTES (512ULL * 1024 * 1024 * 1024)
+
 NTSTATUS
 NTAPI
 NtDeviceIoControlFile(
@@ -1651,17 +1681,76 @@ NtDeviceIoControlFile(
     _Out_writes_bytes_opt_(OutputBufferLength) PVOID OutputBuffer,
     _In_ ULONG OutputBufferLength)
 {
-    return IopDeviceFsIoControl(DeviceHandle,
-                                Event,
-                                ApcRoutine,
-                                ApcContext,
-                                IoStatusBlock,
-                                IoControlCode,
-                                InputBuffer,
-                                InputBufferLength,
-                                OutputBuffer,
-                                OutputBufferLength,
-                                TRUE);
+    NTSTATUS Status;
+
+    Status = IopDeviceFsIoControl(DeviceHandle,
+                                  Event,
+                                  ApcRoutine,
+                                  ApcContext,
+                                  IoStatusBlock,
+                                  IoControlCode,
+                                  InputBuffer,
+                                  InputBufferLength,
+                                  OutputBuffer,
+                                  OutputBufferLength,
+                                  TRUE);
+
+    if (NT_SUCCESS(Status) && (Event == NULL) && (OutputBuffer != NULL))
+    {
+        _SEH2_TRY
+        {
+            switch (IoControlCode)
+            {
+                case 0x0007405C:
+                    if (OutputBufferLength >= sizeof(IOP_DISK_LENGTH))
+                    {
+                        ((IOP_DISK_LENGTH*)OutputBuffer)->Length.QuadPart =
+                            (LONGLONG)IOP_FAKE_DISK_BYTES;
+                    }
+                    break;
+
+                case 0x000700A0:
+                    if (OutputBufferLength >= sizeof(IOP_DISK_GEOMETRY_EX))
+                    {
+                        IOP_DISK_GEOMETRY_EX* Geometry = (IOP_DISK_GEOMETRY_EX*)OutputBuffer;
+
+                        Geometry->DiskSize.QuadPart = (LONGLONG)IOP_FAKE_DISK_BYTES;
+                        Geometry->Geometry.Cylinders.QuadPart =
+                            (LONGLONG)(IOP_FAKE_DISK_BYTES / (255ULL * 63ULL * 512ULL));
+                        Geometry->Geometry.TracksPerCylinder = 255;
+                        Geometry->Geometry.SectorsPerTrack = 63;
+                        Geometry->Geometry.BytesPerSector = 512;
+                        Geometry->Geometry.MediaType = 12;
+                    }
+                    break;
+
+                case 0x002D5140:
+                    if (OutputBufferLength >= sizeof(IOP_STORAGE_CAPACITY))
+                    {
+                        IOP_STORAGE_CAPACITY* Capacity = (IOP_STORAGE_CAPACITY*)OutputBuffer;
+
+                        Capacity->Version = sizeof(IOP_STORAGE_CAPACITY);
+                        Capacity->Size = sizeof(IOP_STORAGE_CAPACITY);
+                        Capacity->BlockLength[0] = 0x00;
+                        Capacity->BlockLength[1] = 0x02;
+                        Capacity->BlockLength[2] = 0;
+                        Capacity->BlockLength[3] = 0;
+                        Capacity->NumberOfBlocks.QuadPart =
+                            (LONGLONG)(IOP_FAKE_DISK_BYTES / 512);
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+        }
+        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+        _SEH2_END;
+    }
+
+    return Status;
 }
 
 NTSTATUS

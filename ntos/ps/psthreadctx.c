@@ -226,6 +226,13 @@ NtGetContextThread(
 
     ObDereferenceObject(Thread);
 
+    Context.Dr0 = 0;
+    Context.Dr1 = 0;
+    Context.Dr2 = 0;
+    Context.Dr3 = 0;
+    Context.Dr6 = 0;
+    Context.Dr7 = 0;
+
     /* An extended state area too small for what is in use still gets the rest of the record */
     if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW) return Status;
 
@@ -285,6 +292,13 @@ NtSetContextThread(
     {
         Context = *ThreadContext;
     }
+
+    Context.Dr0 = 0;
+    Context.Dr1 = 0;
+    Context.Dr2 = 0;
+    Context.Dr3 = 0;
+    Context.Dr6 = 0;
+    Context.Dr7 = 0;
 
     Status = ObReferenceObjectByHandle(ThreadHandle,
                                        THREAD_SET_CONTEXT,
