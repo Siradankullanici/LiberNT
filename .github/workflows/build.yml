@@ -57,10 +57,10 @@ jobs:
     runs-on: ubuntu-24.04
     environment: ${{ (matrix.arch == 'amd64' && github.event_name == 'push' && github.ref == 'refs/heads/master') && 'release-signing' || '' }}
     env:
-      BUILD_TYPE: ${{ matrix.build || (github.event_name == 'push' && 'release' || 'debug') }}
+      BUILD_TYPE: ${{ matrix.build || (github.event_name == 'pull_request' && 'debug' || 'release') }}
       LIVE_CD: ${{ matrix.arch == 'i386' || matrix.arch == 'amd64' }}
-      CCACHE_KEY: ccache-${{ (matrix.build || (github.event_name == 'push' && 'release' || 'debug')) == 'release' && 'release-' || '' }}${{matrix.compiler}}-${{matrix.arch}}${{matrix.variant}}-
-      CCACHE_SEED: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+      CCACHE_KEY: ccache-${{ (matrix.build || (github.event_name == 'pull_request' && 'debug' || 'release')) == 'release' && 'release-' || '' }}${{matrix.compiler}}-${{matrix.arch}}${{matrix.variant}}-
+      CCACHE_SEED: ${{ github.event_name == 'schedule' }}
     steps:
     - name: Free disk space
       run: |
