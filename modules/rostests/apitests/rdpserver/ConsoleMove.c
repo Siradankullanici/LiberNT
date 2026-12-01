@@ -7,18 +7,26 @@
 
 #include <apitest.h>
 #include <winnls.h>
+#include <wingdi.h>
+#include <winuser.h>
 #include <wtsapi32.h>
+#include <lm.h>
 #include "rdpclient.h"
 
 #define ERRINFO_RPC_INITIATED_DISCONNECT 0x00000001
+#define ERRINFO_LOGOFF_BY_USER           0x0000000C
+#define LOGON_MSG_BUMP_OPTIONS           0xFFFFFFFB
+#define LOGON_MSG_SESSION_TERMINATE      0xFFFFFFFD
 
 typedef DWORD (WINAPI *ACTIVE_CONSOLE)(VOID);
 typedef BOOL (WINAPI *QUERY_SESSION)(HANDLE, DWORD, WTS_INFO_CLASS, LPWSTR *, DWORD *);
 typedef VOID (WINAPI *FREE_MEMORY)(PVOID);
+typedef BOOL (WINAPI *ENUMERATE_SESSIONS)(HANDLE, DWORD, DWORD, PWTS_SESSION_INFOW *, DWORD *);
 
 static ACTIVE_CONSOLE ActiveConsole;
 static QUERY_SESSION QuerySession;
 static FREE_MEMORY FreeMemory;
+static ENUMERATE_SESSIONS EnumerateSessions;
 
 /* winpr links WTS functions of its own, so the system's are looked up */
 static BOOL
@@ -32,8 +40,9 @@ LoadSessionFunctions(VOID)
     {
         QuerySession = (QUERY_SESSION)(void *)GetProcAddress(Wtsapi, "WTSQuerySessionInformationW");
         FreeMemory = (FREE_MEMORY)(void *)GetProcAddress(Wtsapi, "WTSFreeMemory");
+        EnumerateSessions = (ENUMERATE_SESSIONS)(void *)GetProcAddress(Wtsapi, "WTSEnumerateSessionsW");
     }
-    return ActiveConsole && QuerySession && FreeMemory;
+    return ActiveConsole && QuerySession && FreeMemory && EnumerateSessions;
 }
 
 static BOOL
@@ -66,11 +75,73 @@ QueryNumber(DWORD Session, WTS_INFO_CLASS Class)
     return Number;
 }
 
+/* A session shown to a client draws to the remote display adapter, not to the disconnected display */
+static VOID
+CheckRemoteDisplay(VOID)
+{
+    DISPLAY_DEVICEW Device = { sizeof(Device) };
+    DWORD Index;
+    BOOL Found = FALSE;
+
+    for (Index = 0; !Found && EnumDisplayDevicesW(NULL, Index, &Device, 0); Index++)
+    {
+        Found = (Device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+        if (!Found)
+            Device.cb = sizeof(Device);
+    }
+    /* Windows 11 lists no display device in a session shown to a client */
+    trace("primary display '%ls' '%ls', %lu devices\n", Found ? Device.DeviceString : L"", Found ? Device.DeviceID : L"",
+          Index);
+    ok(!Found || wcsstr(Device.DeviceString, L"Remote Display") != NULL, "the session draws to '%ls'\n",
+       Device.DeviceString);
+}
+
+static DWORD
+UserSession(PCWSTR User)
+{
+    PWTS_SESSION_INFOW Sessions;
+    WCHAR Name[128];
+    DWORD Count, Index, Found = MAXDWORD;
+
+    if (!EnumerateSessions(WTS_CURRENT_SERVER_HANDLE, 0, 1, &Sessions, &Count))
+        return MAXDWORD;
+    for (Index = 0; Index < Count && Found == MAXDWORD; Index++)
+    {
+        if (QueryString(Sessions[Index].SessionId, WTSUserName, Name, ARRAYSIZE(Name)) && !_wcsicmp(Name, User))
+            Found = Sessions[Index].SessionId;
+    }
+    FreeMemory(Sessions);
+    return Found;
+}
+
 static BOOL
 ConsoleMoved(DWORD Console)
 {
     DWORD Now = ActiveConsole();
     return Now != Console && Now != MAXDWORD;
+}
+
+/* A client of another user gets a session of its own; the console session nobody signed in to stays the console */
+static VOID
+SignInNextToConsole(DWORD Console)
+{
+    RDP_CLIENT Client;
+    WCHAR Name[128];
+    DWORD Session = MAXDWORD, Wait;
+
+    if (!RdpTestAddUser(L"rdpfree"))
+        return;
+    RdpClientStart(&Client, "rdpfree", NULL);
+    ok(RdpClientWaitConnected(&Client), "rdpfree could not connect: 0x%08x\n", Client.Error);
+    for (Wait = 0; Wait < 120 && Client.Alive && (Session = UserSession(L"rdpfree")) == MAXDWORD; Wait++)
+        Sleep(1000);
+    ok(Session != MAXDWORD && Session != Console, "rdpfree signed in to session %lu, the console is %lu\n", Session,
+       Console);
+    ok(ActiveConsole() == Console, "the console went from session %lu to %lu\n", Console, ActiveConsole());
+    ok(QueryString(Console, WTSUserName, Name, ARRAYSIZE(Name)) && !Name[0],
+       "'%ls' is signed in at the console session %lu\n", Name, Console);
+    RdpClientStop(&Client);
+    NetUserDel(NULL, L"rdpfree");
 }
 
 START_TEST(ConsoleMove)
@@ -109,12 +180,15 @@ START_TEST(ConsoleMove)
             Sleep(100);
         NewConsole = ActiveConsole();
         ok(NewConsole != Console && NewConsole != MAXDWORD, "the console stayed in session %lu\n", NewConsole);
+        for (Wait = 0; Wait < 300 && QueryNumber(Console, WTSConnectState) != WTSActive; Wait++)
+            Sleep(100);
         ok(QueryNumber(Console, WTSClientProtocolType) == WTS_PROTOCOL_TYPE_RDP,
            "session %lu of %s has protocol type %lu\n", Console, User, QueryNumber(Console, WTSClientProtocolType));
         ok(QueryNumber(Console, WTSConnectState) == WTSActive, "session %lu of %s is in state %lu\n", Console, User,
            QueryNumber(Console, WTSConnectState));
         QueryString(Console, WTSWinStationName, Station, ARRAYSIZE(Station));
         ok(!_wcsnicmp(Station, L"RDP-Tcp#", 8), "session %lu of %s is on station '%ls'\n", Console, User, Station);
+        CheckRemoteDisplay();
         for (Wait = 0; Wait < 300 && QueryNumber(NewConsole, WTSConnectState) != WTSConnected; Wait++)
             Sleep(100);
         ok(QueryNumber(NewConsole, WTSConnectState) == WTSConnected, "the console session %lu is in state %lu\n",
@@ -130,6 +204,7 @@ START_TEST(ConsoleMove)
         ok(QueryNumber(Console, WTSConnectState) == WTSDisconnected, "session %lu of %s is in state %lu\n", Console,
            User, QueryNumber(Console, WTSConnectState));
         ok(ActiveConsole() == NewConsole, "the console went from session %lu to %lu\n", NewConsole, ActiveConsole());
+        SignInNextToConsole(NewConsole);
     }
     else
     {
@@ -260,5 +335,90 @@ START_TEST(ConsoleContention)
         ok(ActiveConsole() == NewConsole, "the console went from session %lu to %lu\n", NewConsole, ActiveConsole());
     }
     RdpClientStop(&Client);
+    RdpTestEnd(&Setup);
+}
+
+#define CONTENDER "rdpbump"
+#define SCANCODE_ENTER 0x1C
+
+static VOID
+CheckConsoleKept(DWORD Console, PCWSTR User)
+{
+    WCHAR Name[128];
+
+    ok(ActiveConsole() == Console, "the console went from session %lu to %lu\n", Console, ActiveConsole());
+    ok(QueryString(Console, WTSUserName, Name, ARRAYSIZE(Name)) && !_wcsicmp(Name, User),
+       "'%ls' is signed in at the console session %lu, not '%ls'\n", Name, Console, User);
+    ok(QueryNumber(Console, WTSConnectState) == WTSActive, "the console session %lu is in state %lu\n", Console,
+       QueryNumber(Console, WTSConnectState));
+}
+
+static VOID
+TraceNotifications(PRDP_CLIENT Client)
+{
+    LONG Index;
+
+    for (Index = 0; Index < Client->NotifyCount; Index++)
+        trace("notification %ld: 0x%08x data %u\n", Index, Client->NotifyType[Index], Client->NotifyData[Index]);
+}
+
+/* Another user connects while the console user is active; the client is asked first */
+START_TEST(RemoteContention)
+{
+    RDP_TEST_SETUP Setup;
+    RDP_CLIENT Client;
+    WCHAR User[128];
+    DWORD Console, Asked, Wait;
+
+    if (!LoadSessionFunctions())
+    {
+        skip("No session functions\n");
+        return;
+    }
+    Console = ActiveConsole();
+    if (Console == MAXDWORD || !QueryString(Console, WTSUserName, User, ARRAYSIZE(User)) || !User[0])
+    {
+        skip("Nobody is signed in at the console, which is session %lu\n", Console);
+        return;
+    }
+    if (!RdpTestStart(&Setup))
+        return;
+    if (RdpTestAddUser(L"" CONTENDER))
+    {
+        RdpClientStart(&Client, CONTENDER, NULL);
+        ok(RdpClientWaitConnected(&Client), "%s could not connect: 0x%08x\n", CONTENDER, Client.Error);
+        ok(RdpClientWaitNotify(&Client, LOGON_MSG_BUMP_OPTIONS, 60000), "%s was not offered to bump the console user\n",
+           CONTENDER);
+        trace("%ld notifications, first 0x%08x data %u\n", Client.NotifyCount, Client.NotifyType[0],
+              Client.NotifyData[0]);
+        Sleep(3000);
+        ok(!Client.Disconnected, "%s was disconnected while asked: 0x%x\n", CONTENDER, Client.ErrorInfo);
+        CheckConsoleKept(Console, User);
+        RdpClientPressKey(&Client, SCANCODE_ENTER);
+        for (Wait = 0; Wait < 200 && !Client.Disconnected; Wait++)
+            Sleep(100);
+        ok(Client.Disconnected, "%s stayed connected after declining\n", CONTENDER);
+        ok(RdpClientWaitNotify(&Client, LOGON_MSG_SESSION_TERMINATE, 0), "%s was not told the session ends\n",
+           CONTENDER);
+        trace("declined: error info 0x%x\n", Client.ErrorInfo);
+        TraceNotifications(&Client);
+        RdpClientStop(&Client);
+        CheckConsoleKept(Console, User);
+
+        RdpClientStart(&Client, CONTENDER, NULL);
+        ok(RdpClientWaitConnected(&Client), "%s could not connect again: 0x%08x\n", CONTENDER, Client.Error);
+        ok(RdpClientWaitNotify(&Client, LOGON_MSG_BUMP_OPTIONS, 60000),
+           "%s was not offered to bump the console user again\n", CONTENDER);
+        Asked = GetTickCount();
+        for (Wait = 0; Wait < 900 && !Client.Disconnected; Wait++)
+            Sleep(100);
+        ok(Client.Disconnected, "%s stayed connected without an answer\n", CONTENDER);
+        ok(Client.ErrorInfo == ERRINFO_LOGOFF_BY_USER, "unanswered: error info 0x%x\n", Client.ErrorInfo);
+        trace("unanswered: ended after %lu ms\n", GetTickCount() - Asked);
+        ok(GetTickCount() - Asked >= 20000, "%s was dropped after only %lu ms\n", CONTENDER, GetTickCount() - Asked);
+        RdpClientStop(&Client);
+        CheckConsoleKept(Console, User);
+    }
+    NetUserDel(NULL, L"" CONTENDER);
     RdpTestEnd(&Setup);
 }
